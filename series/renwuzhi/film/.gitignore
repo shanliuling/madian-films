@@ -1,0 +1,6 @@
+node_modules/
+out/
+# BGM has copyright and the repo is public; map videos can be regenerated with maps/*.py
+public/audio/
+public/maps/
+
