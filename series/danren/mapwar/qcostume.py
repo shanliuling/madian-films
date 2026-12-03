@@ -1,4 +1,4 @@
-"""演义 / 戏曲式夸张扮相部件：霸王盔（雉鸡翎、绒球、额冠、珠串）、大靠（护心镜、靠肚、靠腿、披膊、狮蛮带）、四面靠旗、厚底靴、霸王戟（吞口、月牙、大红缨）、樊哙虎皮、汉兵号衣。
+"""演义 / 戏曲式夸张扮相部件（另有唐式幞头 futou，含正面）：霸王盔（雉鸡翎、绒球、额冠、珠串）、大靠（护心镜、靠肚、靠腿、披膊、狮蛮带）、四面靠旗、厚底靴、霸王戟（吞口、月牙、大红缨）、樊哙虎皮、汉兵号衣。
 全部画在 rig.draw 的本地坐标里。"""
 import math, cairo, numpy as np
 from .qdraw import lin, rad, gold_metal, beast, GOLD, GOLD_L, GOLD_D, head_path, rrect, poly
@@ -306,6 +306,48 @@ def hat(c, R, kind, shape, t, spec):
         else:
             c.arc(-0.1 * R, -1.1 * R, 0.3 * R, 0, TAU); c.set_source_rgb(*hc); c.fill_preserve(); c.set_source_rgb(*OL); c.set_line_width(0.04 * R); c.stroke()
             c.move_to(-0.5 * R, -1.1 * R); c.line_to(0.35 * R, -1.15 * R); c.set_source(gold_metal(0, -1.2 * R, 0, -1.0 * R)); c.set_line_width(0.05 * R); c.stroke()
+
+
+FUTOU_DARK = [(0, (0.30, 0.29, 0.33)), (1, (0.04, 0.04, 0.05))]
+
+
+def futou(c, R, spec, P, t):
+    """唐式幞头（gear='futou'）：黑纱罩顶 + 高巾子 + 脑后两只上翘的硬脚。正面特写（head(..., front=True)）时两只脚向两侧伸出。
+    spec 可选：futou_band=(r,g,b) 额前加一道带子（正面再加一颗珠饰），默认不加。"""
+    shape = spec.get('head', 'round'); hc = spec.get('hair', (0.07, 0.06, 0.06)); band = spec.get('futou_band')
+    if spec.get('_front'):
+        lw = 0.045 * R
+        for k in (-1, 1):                                                      # 两只硬脚：从巾子后面向两侧斜上伸出
+            fl = 0.025 * math.sin(t * 4 + k)
+            c.save(); c.translate(k * 0.42 * R, -1.02 * R); c.rotate(k * (-0.32 + fl)); L = 1.25 * R
+            c.move_to(0, -0.05 * R); c.curve_to(k * 0.4 * R, -0.12 * R, k * 0.9 * R, -0.12 * R, k * L, -0.07 * R)
+            c.curve_to(k * (L + 0.1 * R), -0.04 * R, k * (L + 0.1 * R), 0.05 * R, k * L, 0.06 * R)
+            c.curve_to(k * 0.9 * R, 0.03 * R, k * 0.4 * R, 0.05 * R, 0, 0.05 * R); c.close_path()
+            fs(c, lin(0, -0.15 * R, 0, 0.1 * R, FUTOU_DARK), lw); c.restore()
+        c.save(); head_path(c, 0, 0, R, shape); c.clip(); c.rectangle(-2 * R, -2 * R, 4 * R, 1.64 * R)    # 头发（对称）+ 两鬓
+        for k in (-1, 1): c.rectangle(min(k * 1.15 * R, k * 0.8 * R), -0.4 * R, 0.35 * R, 0.55 * R)
+        c.set_source_rgb(*hc); c.fill(); c.restore()
+        head_path(c, 0, 0, R, shape); c.set_source_rgb(*OL); c.set_line_width(0.05 * R); c.stroke()
+        c.save(); c.rectangle(-2 * R, -2.6 * R, 4 * R, 2.24 * R); c.clip(); head_path(c, 0, -0.03 * R, R, shape, 1.07)      # 纱罩
+        fs(c, rad(-0.25 * R, -0.9 * R, 0.05 * R, 1.3 * R, [(0, (0.36, 0.35, 0.4)), (0.6, (0.1, 0.1, 0.12)), (1, (0.03, 0.03, 0.04))]), 0.05 * R); c.restore()
+        c.save(); c.translate(0, -1.1 * R); c.scale(1.0, 0.88); c.arc(0, 0, 0.5 * R, 0, TAU); c.restore()                      # 高巾子
+        fs(c, rad(-0.15 * R, -1.3 * R, 0.03 * R, 0.6 * R, [(0, (0.4, 0.39, 0.44)), (1, (0.05, 0.05, 0.06))]), 0.045 * R)
+        c.move_to(0, -1.52 * R); c.curve_to(0.05 * R, -1.3 * R, 0.05 * R, -1.0 * R, 0, -0.8 * R); c.set_source_rgba(0, 0, 0, 0.5); c.set_line_width(0.03 * R); c.stroke()
+        if band:
+            c.move_to(-1.03 * R, -0.37 * R); c.line_to(1.03 * R, -0.37 * R); c.set_source_rgb(*band); c.set_line_width(0.065 * R); c.stroke()
+            c.arc(0, -0.5 * R, 0.075 * R, 0, TAU); fs(c, tuple(min(1, v * 1.1 + 0.05) for v in band), 0.02 * R)
+        return
+    hair(c, R, shape, hc)
+    for k, (ang, ln) in enumerate(((-0.95, 0.62), (-0.55, 0.58))):          # 两只上翘的脚（翼），先画，压在巾子后面
+        fl = 0.03 * math.sin(t * 4 + k)
+        c.save(); c.translate(-0.35 * R, -1.22 * R); c.rotate(ang + fl)
+        c.move_to(0, 0); c.curve_to(-0.25 * R, -0.22 * R, -ln * R, -0.26 * R, -ln * R - 0.12 * R, -0.08 * R)
+        c.curve_to(-ln * R - 0.05 * R, 0.08 * R, -0.3 * R, 0.12 * R, 0, 0.1 * R); c.close_path()
+        fs(c, lin(0, -0.3 * R, 0, 0.1 * R, FUTOU_DARK), 0.04 * R); c.restore()
+    c.save(); c.rectangle(-2 * R, -2.5 * R, 4 * R, 2.16 * R); c.clip(); head_path(c, 0, -0.03 * R, R, shape, 1.07)
+    fs(c, lin(-R, -R, R, 0, FUTOU_DARK), 0.05 * R); c.restore()
+    c.arc(-0.12 * R, -1.12 * R, 0.42 * R, 0, TAU); fs(c, lin(-0.5 * R, -1.5 * R, 0.3 * R, -0.8 * R, FUTOU_DARK), 0.045 * R)
+    if band: c.move_to(-1.02 * R, -0.36 * R); c.line_to(1.02 * R, -0.36 * R); c.set_source_rgb(*band); c.set_line_width(0.06 * R); c.stroke()
 
 
 def lady_eyes(c, eyes, R, t):
