@@ -75,6 +75,38 @@ def pompom(c, x, y, r):
 
 
 # ================================================================ 表情
+# 睁开的大眼：眼白 + 瞳孔 + 高光，可以盖上眼皮、往某个方向看。P 里可再给 look=(dx, dy)（-1..1，瞳孔方向）、lid（0..1 上眼皮盖住多少）、eye_k（睁开程度）覆盖预设。
+OPEN_EYES = {'pop': dict(k=1.0, lid=0.0, look=(0.0, 0.0)),               # 瞪圆
+             'deadpan': dict(k=1.0, lid=0.5, look=(0.0, 0.05)),          # 死鱼眼：半睁、无奈
+             'look_down': dict(k=0.85, lid=0.22, look=(0.0, 0.9)),       # 低头看（看手、看地图）
+             'squint_glint': dict(k=1.0, lid=0.58, look=(0.15, 0.1), glint=True)}   # 眯眼 + 眼角一闪（有主意了）
+
+
+def open_eyes(c, eyes, R, spec, P, t, mode):
+    d = dict(OPEN_EYES[mode]); k = P.get('eye_k', d['k']); lid = P.get('lid', d['lid']); lx, ly = P.get('look', d['look'])
+    front = P.get('front'); lw = max(1.5, 0.045 * R)
+    if not front and 'look' not in P: lx = lx + 0.35                         # 侧面：默认看向前方
+    for i, (x, y, kk) in enumerate(eyes):
+        rx, ry = 0.19 * R * kk, 0.23 * R * kk * max(0.06, k); ey = y + 0.01 * R; ytop = ey - ry + 2 * ry * lid
+        def ell(): c.save(); c.translate(x, ey); c.scale(rx, ry); c.arc(0, 0, 1, 0, 2 * PI); c.restore()
+        c.save(); ell(); c.clip(); c.rectangle(x - rx - 2, ytop, 2 * rx + 4, 2 * ry + 4); c.clip()
+        c.rectangle(x - rx - 2, ey - ry - 2, 2 * rx + 4, 2 * ry + 4); c.set_source_rgb(1, 1, 1); c.fill()
+        px, py = x + lx * 0.4 * rx, ey + ly * 0.45 * ry
+        c.arc(px, py, 0.095 * R * kk, 0, 2 * PI); c.set_source_rgb(*OL); c.fill()
+        c.arc(px - 0.03 * R * kk, py - 0.035 * R * kk, 0.032 * R * kk, 0, 2 * PI); c.set_source_rgb(1, 1, 1); c.fill()
+        c.restore()
+        c.save(); c.rectangle(x - rx - lw * 2, ytop, 2 * rx + lw * 4, 2 * ry + lw * 4); c.clip(); ell(); c.set_source_rgb(*OL); c.set_line_width(lw * 0.9); c.stroke(); c.restore()
+        if lid > 0.02:                                                        # 上眼皮：一道粗线
+            hw = rx * math.sqrt(max(0.0, 1 - (1 - 2 * lid) ** 2)) * 1.12
+            c.move_to(x - hw, ytop); c.line_to(x + hw, ytop); c.set_source_rgb(*OL); c.set_line_width(lw * 1.6); c.set_line_cap(cairo.LINE_CAP_ROUND); c.stroke()
+    if d.get('glint') and P.get('glint', 1.0) > 0:                            # 眼角一闪：四角星
+        x, y, kk = eyes[-1]; a = P.get('glint', 1.0); s_ = 0.13 * R * (0.75 + 0.35 * abs(math.sin(t * 6)))
+        c.save(); c.translate(x + 0.27 * R * kk, y - 0.12 * R); c.rotate(t * 3)
+        for j in range(4): c.move_to(0, 0); c.line_to(math.cos(j * PI / 2) * s_, math.sin(j * PI / 2) * s_)
+        c.set_line_cap(cairo.LINE_CAP_ROUND); c.set_source_rgba(*OL, 0.8 * a); c.set_line_width(0.075 * R); c.stroke_preserve()
+        c.set_source_rgba(1, 0.97, 0.7, a); c.set_line_width(0.04 * R); c.stroke(); c.restore()
+
+
 def face(c, R, spec, P, t):
     eye = P.get('eye', 'dot'); brow = P.get('brow', 'none'); mouth = P.get('mouth', 'flat'); fx = P.get('fx', ())
     ox = 0.0 if P.get('front') else 0.22 * R; lw = max(1.5, 0.045 * R)
@@ -106,11 +138,13 @@ def face(c, R, spec, P, t):
             c.move_to(x - r * 1.2, y - sgn * r * 0.1); c.curve_to(x - r * 0.4, y + sgn * r * 0.8, x + r * 0.4, y + sgn * r * 0.8, x + r * 1.2, y - sgn * r * 0.1); c.set_source_rgb(*OL); c.set_line_width(lw * 1.3); c.stroke()
         elif eye == 'squeeze':
             c.move_to(x - r, y - r); c.line_to(x + r, y); c.line_to(x - r, y + r); c.set_source_rgb(*OL); c.set_line_width(lw * 1.3); c.stroke()
+        elif eye in OPEN_EYES: pass                                           # 睁开的大眼（瞪眼/死鱼眼/低头看/眯眼闪光）：循环后统一画
         elif eye == 'dizzy':
             c.move_to(x, y)
             for k_ in range(30): a = k_ * 0.5 + t * 8; rr = r * 0.05 * k_; c.line_to(x + math.cos(a) * rr, y + math.sin(a) * rr)
             c.set_source_rgb(*OL); c.set_line_width(lw * 0.8); c.stroke()
     if eye == 'lady': opera.lady_eyes(c, eyes, R, t)
+    if eye in OPEN_EYES: open_eyes(c, eyes, R, spec, P, t, eye)
     # 眉
     if brow != 'none':
         c.set_source_rgb(*spec.get('browcol', OL)); c.set_line_width(lw * 2.2 * spec.get('brow_w', 1.0)); c.set_line_cap(cairo.LINE_CAP_ROUND)
@@ -223,6 +257,7 @@ def extras_world(c, P, S, J, R, t):
 # ================================================================ 头盔 / 发型
 def headgear(c, R, spec, P, t):
     g = spec.get('gear'); vel = P.get('vx', 0)
+    if g == 'futou': opera.futou(c, R, spec, P, t); return                  # 唐式幞头（含正面）
     if g == 'bawang2': opera.bawang2(c, R, P, t, spec.get('head', 'square')); return
     if g in ('mian', 'guan', 'douli', 'bun', 'oldbun'): opera.hat(c, R, g, spec.get('head', 'round'), t, spec); return
     if spec.get('modern_hair'): opera.modern_hair(c, R, spec)
@@ -388,3 +423,91 @@ def head(c, x, y, R, spec, P, t=0.0, olw=None):
     face(c, R, spec, P, t)
     headgear(c, R, spec, P, t)
     c.restore()
+
+
+# ================================================================ 正面半身（带手势）
+def _front_arm(c, sx, sy, hx, hy, R, col, trim, skin, shape='fist', wide=True):
+    """正面的一条胳膊：肩 (sx, sy) → 手 (hx, hy)。shape: 'fist' 拳 / 'open' 或 ('open', 角度) 摊开的手掌 / ('point', 角度) 伸食指 / ('thumb', 角度) 竖拇指；角度是屏幕角（0 朝右，-π/2 朝上）。"""
+    dk = tuple(v * 0.78 for v in col); lw = max(1.5, 0.045 * R); c.set_line_cap(cairo.LINE_CAP_ROUND)
+    for w_, cc in ((0.62 * R + 2 * lw, OL), (0.62 * R, col)):
+        c.move_to(sx, sy); c.line_to(hx, hy); c.set_source_rgb(*cc); c.set_line_width(w_); c.stroke()
+    a = math.atan2(hy - sy, hx - sx); px, py = -math.sin(a), math.cos(a); ca, sa = math.cos(a), math.sin(a)
+    if wide:                                                                   # 宽袖口（长袍）
+        cx_, cy_ = sx + (hx - sx) * 0.8, sy + (hy - sy) * 0.8
+        c.move_to(cx_ + px * 0.34 * R, cy_ + py * 0.34 * R); c.line_to(cx_ + px * 0.48 * R + ca * 0.22 * R, cy_ + py * 0.48 * R + sa * 0.22 * R)
+        c.line_to(cx_ - px * 0.48 * R + ca * 0.22 * R, cy_ - py * 0.48 * R + sa * 0.22 * R); c.line_to(cx_ - px * 0.34 * R, cy_ - py * 0.34 * R); c.close_path(); fs(c, dk, lw)
+        c.move_to(cx_ + px * 0.48 * R + ca * 0.22 * R, cy_ + py * 0.48 * R + sa * 0.22 * R); c.line_to(cx_ - px * 0.48 * R + ca * 0.22 * R, cy_ - py * 0.48 * R + sa * 0.22 * R)
+        c.set_source_rgb(*trim); c.set_line_width(0.1 * R); c.stroke()
+    ex, ey = hx + ca * 0.12 * R, hy + sa * 0.12 * R
+    kind, ang = (shape, None) if isinstance(shape, str) else shape
+    if kind in ('point', 'thumb'):                                             # 伸出的手指（先画，拳头压在根部）
+        L, w = (0.42 * R, 0.1 * R) if kind == 'point' else (0.3 * R, 0.13 * R)
+        c.save(); c.translate(ex, ey); c.rotate(ang); c.move_to(0.1 * R, 0); c.line_to(0.1 * R + L, 0); c.set_source_rgb(*OL); c.set_line_width(w + 2 * lw); c.stroke()
+        c.move_to(0.1 * R, 0); c.line_to(0.1 * R + L, 0); c.set_source_rgb(*skin); c.set_line_width(w); c.stroke(); c.restore()
+    if kind == 'open':                                                         # 摊开的手掌：掌 + 四个指头朝上（可用 ('open', 角度) 改指头方向）
+        for j in range(4):
+            fa = (-PI / 2 if ang is None else ang) - 0.55 + j * 0.37; c.move_to(ex, ey); c.line_to(ex + math.cos(fa) * 0.34 * R, ey + math.sin(fa) * 0.34 * R)
+            c.set_source_rgb(*OL); c.set_line_width(0.11 * R + 2 * lw); c.stroke()
+            c.move_to(ex, ey); c.line_to(ex + math.cos(fa) * 0.34 * R, ey + math.sin(fa) * 0.34 * R); c.set_source_rgb(*skin); c.set_line_width(0.11 * R); c.stroke()
+        c.save(); c.translate(ex, ey); c.scale(1.1, 1.0); c.arc(0, 0, 0.25 * R, 0, 2 * PI); c.restore(); fs(c, skin, lw)
+    else:
+        c.arc(ex, ey, 0.24 * R, 0, 2 * PI); fs(c, skin, lw)
+    return ex, ey
+
+
+def front_body(c, x, y, R, spec, P, t=0.0, hands=((-0.95, 2.35), (0.95, 2.35)), shapes=('fist', 'fist'), over=(False, False), bottom=None):
+    """正面半身：(x, y) 头中心，R 头半径，身子画到 bottom（默认 y + 6R，一般在画面外）。
+    hands：画面左、右两只手相对头中心的位置（以 R 为单位）；shapes：两只手的手形（见 _front_arm）；over：这只胳膊画在头的上层（手在脸前、托腮时用）。
+    衣服按角色参数表：robe（交领、腰带、袖口、团纹 emblem）/ uniform（V 领、纽扣、领章）/ 其他按 armor 色画铠甲；cloak / cape 画在身后。
+    P 是表情（eye / brow / mouth / fx / tilt / look / lid …），头用 head(..., front=True) 画。返回两只手的屏幕坐标。
+    常用手势的预设在 qchar.bust()。"""
+    robe, uni = spec.get('robe'), spec.get('uniform')
+    col = robe or uni or spec.get('armor', (0.45, 0.45, 0.5)); dk = tuple(v * 0.72 for v in col)
+    trim = spec.get('trim', spec.get('collar', dk)); skin = spec.get('skin', (0.96, 0.84, 0.70)); lw = max(2, 0.045 * R)
+    top = y + 0.8 * R; bot = y + 6 * R if bottom is None else bottom
+    cl_ = spec.get('cloak') or spec.get('cape')
+    if cl_:                                                                    # 披风：身后露出两边
+        c.move_to(x - 1.6 * R, bot); c.curve_to(x - 1.75 * R, top + 0.5 * R, x - 0.9 * R, top - 0.05 * R, x, top - 0.05 * R)
+        c.curve_to(x + 0.9 * R, top - 0.05 * R, x + 1.75 * R, top + 0.5 * R, x + 1.6 * R, bot); c.close_path(); fs(c, tuple(cl_), lw)
+    g = cairo.LinearGradient(x - 1.4 * R, 0, x + 1.4 * R, 0); g.add_color_stop_rgb(0, *dk); g.add_color_stop_rgb(0.45, *col); g.add_color_stop_rgb(1, *dk)
+    c.move_to(x - 1.32 * R, bot); c.curve_to(x - 1.42 * R, top + 0.45 * R, x - 0.85 * R, top, x, top); c.curve_to(x + 0.85 * R, top, x + 1.42 * R, top + 0.45 * R, x + 1.32 * R, bot); c.close_path()
+    fs(c, g, lw)
+    if robe:
+        if spec.get('emblem'):                                                 # 胸前团纹
+            ec = spec.get('trim', (0.85, 0.55, 0.15))
+            for k in (-1, 1):
+                cx_, cy_ = x + k * 0.66 * R, y + 1.45 * R
+                c.arc(cx_, cy_, 0.27 * R, 0, 2 * PI); c.set_source_rgba(*ec, 0.5); c.fill()
+                c.arc(cx_, cy_, 0.27 * R, 0, 2 * PI); c.set_source_rgb(*tuple(v * 0.75 for v in ec)); c.set_line_width(0.035 * R); c.stroke()
+        cc = spec.get('collar', dk)                                            # 交领（右衽）
+        c.move_to(x - 0.46 * R, top + 0.02 * R); c.line_to(x + 0.28 * R, y + 1.78 * R); c.set_source_rgb(*cc); c.set_line_width(0.2 * R); c.stroke()
+        c.move_to(x + 0.46 * R, top + 0.02 * R); c.line_to(x + 0.02 * R, y + 1.22 * R); c.stroke()
+        if bot > y + 2.1 * R and spec.get('belt'):
+            c.rectangle(x - 1.36 * R, y + 1.9 * R, 2.72 * R, 0.2 * R); fs(c, spec['belt'], lw)
+            if spec.get('trim'):
+                for k in range(-3, 4): c.rectangle(x + k * 0.36 * R - 0.07 * R, y + 1.93 * R, 0.14 * R, 0.14 * R); c.set_source_rgb(*spec['trim']); c.fill()
+    elif uni:
+        c.move_to(x - 0.42 * R, top - 0.05 * R); c.line_to(x, top + 0.45 * R); c.line_to(x + 0.42 * R, top - 0.05 * R); c.set_source_rgb(*spec.get('collar', dk)); c.set_line_width(0.16 * R); c.stroke()
+        if spec.get('collar_tab'):
+            for k in (-1, 1): c.rectangle(x + k * 0.32 * R - 0.09 * R, top + 0.12 * R, 0.18 * R, 0.14 * R); c.set_source_rgb(*spec['collar_tab']); c.fill()
+        for k in range(3): c.arc(x, top + 0.6 * R + k * 0.42 * R, 0.06 * R, 0, 2 * PI); c.set_source_rgb(0.25, 0.22, 0.18); c.fill()
+        for k in (-1, 1): c.rectangle(x + k * 0.75 * R - 0.28 * R, top + 0.75 * R, 0.56 * R, 0.4 * R); c.set_source_rgba(0, 0, 0, 0.12); c.fill()
+    else:                                                                      # 铠甲：甲片纹 + 金色领口 + 圆肩甲
+        c.save(); c.move_to(x - 1.32 * R, bot); c.curve_to(x - 1.42 * R, top + 0.45 * R, x - 0.85 * R, top, x, top); c.curve_to(x + 0.85 * R, top, x + 1.42 * R, top + 0.45 * R, x + 1.32 * R, bot); c.close_path(); c.clip()
+        c.set_source_rgba(0, 0, 0, 0.18); c.set_line_width(0.03 * R)
+        for j in range(12):
+            yy = top + 0.35 * R + j * 0.28 * R
+            for i in range(-6, 7): c.arc(x + i * 0.26 * R + (j % 2) * 0.13 * R, yy, 0.13 * R, 0, PI); c.stroke()
+        c.restore()
+        c.move_to(x - 0.5 * R, top + 0.05 * R); c.curve_to(x - 0.2 * R, top + 0.35 * R, x + 0.2 * R, top + 0.35 * R, x + 0.5 * R, top + 0.05 * R); c.set_source(gold_metal(0, top, 0, top + 0.4 * R)); c.set_line_width(0.12 * R); c.stroke()
+    shoulders = ((x - 1.08 * R, y + 1.02 * R), (x + 1.08 * R, y + 1.02 * R)); out = [None, None]
+    def arms(layer):
+        for i in (0, 1):
+            if bool(over[i]) == layer:
+                out[i] = _front_arm(c, *shoulders[i], x + hands[i][0] * R, y + hands[i][1] * R, R, col, trim, skin, shapes[i], wide=bool(robe))
+                if not robe and not uni and spec.get('pauldron', True):
+                    c.arc(*shoulders[i], 0.32 * R, 0, 2 * PI); fs(c, gold_metal(shoulders[i][0] - 0.3 * R, shoulders[i][1] - 0.3 * R, shoulders[i][0] + 0.3 * R, shoulders[i][1] + 0.3 * R), lw)
+    arms(False)
+    head(c, x, y, R, spec, dict(P, front=True), t)
+    arms(True)
+    return out

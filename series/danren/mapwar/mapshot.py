@@ -4,7 +4,12 @@
 MapShot(world, sc) 的 sc（dict，全部可选，按需给）：
   style      callable(t) -> 'ink' | 'night'                    默认全程 'ink'
   camseg     [[(t, lon, lat, zoom, tilt), ...], ...]            每段是一次连续的地图镜头；tilt 1=斜视沙盘 0=垂直俯视（可在段内渐变）
+  clamp      True（默认）/ False                                镜头防露边：每帧把画面四角反投到地图纹理上，出界就微拉近 / 平移，夹完再平滑；
+                                                               不出界的帧镜头不变。也可写 MapShot(world, sc, clamp=False) 关掉。检查用 tools/edgecheck.py
+  clamp_pad  (画面外扩像素, 纹理内缩像素)，默认 (2, 2)；抖动的幅度会自动加进画面外扩里
   armies     [dict(n=名, o=势力, cav=0/1, path=[(t, lon, lat, 万人)], rout=[(t0,t1)], tags=[(t0,t1,'56万')], die=t)]
+             阵型 form：'block' 方阵（默认）/ 'ring' 散成一圈围住 path 所在的点（围城：path 写城的经纬度），
+             ring=dict(r=半径(纬度的度), t=(散开时刻, 收拢时刻), spin=每秒绕几圈(0=原地围着、脸朝里；正=逆时针走), n=人数, a0=起始角)
   arrows     [(t_start, t_full, t_fade, owner, width, [(lon,lat),...])]
   fires      [(lon, lat, t0, t1)]                               交火点
   dates      [(t, 主日期, 副日期)]                                左上角
@@ -12,7 +17,7 @@ MapShot(world, sc) 的 sc（dict，全部可选，按需给）：
   shakes     [(t, 幅度)]     flashes [t, ...]
   regions    [(名, lon, lat)]   全局俯视时显示的地区名      keycity  {城名}  全局俯视时仍显示名字的城
   hud        dict(share=True, order=[势力id...], note='…为示意')
-  ground_fx  callable(ms, c, t, Sp, st)          画在地面上的自定义图形（Sp(lon,lat)->(x,y,scale)）
+  ground_fx  callable(ms, c, t, Sp, st)          画在地面上的自定义图形（Sp(lon,lat)->(x,y,scale)）；示例写法：本文件的 ridge_wash()（山脉淡墨晕染）
   overlay    callable(ms, X, t, Sp, st, tilt)    自定义文字（X 是 util.Txt）
   post       callable(frame, t, st) -> frame     自定义调色（如某段压暗）
   top        callable(ms, img, t) -> img         最后叠加（如贴人物）
@@ -22,6 +27,7 @@ import numpy as np, cairo, cv2
 from .util import SW, SH, FPS, TAU, cl, ease, eout, hsh, surf_rgba, to_img, Txt, VR, HAZE, grain
 
 NEUTRAL_FLAG = {'ink': (0.45, 0.42, 0.38), 'night': (0.5, 0.45, 0.4)}
+CLAMP_PAD = (2.0, 2.0)          # 防露边的余量：(画面四角往外扩几像素, 纹理边往里缩几像素)
 
 
 def figs(wan):
@@ -29,9 +35,55 @@ def figs(wan):
     return 3 if wan < 0.005 else 5 if wan < 0.05 else int(max(7, min(84, 4 + 10.5 * math.sqrt(wan))))
 
 
+def _polyline(c, pts):
+    c.move_to(*pts[0])
+    for p in pts[1:]: c.line_to(*p)
+
+
+def ridge_wash(c, Sp, st, pts, k=0.0, width=1.0, col=None, base=None, strokes=60, seed=4):
+    """山脉淡墨晕染（ground_fx 的一个示例写法，默认不启用）：沿山脊线叠三道由宽到窄的淡墨，再皴几十笔短斜线。
+    pts 山脊线 [(lon, lat), ...]；k 0..1 强调程度（讲到这座山时加深）；width 宽度倍数；base 平时的浓淡（默认宣纸 0.05 / 夜色 0.10）。
+    用法：sc['ground_fx'] = lambda ms, c, t, Sp, st: ridge_wash(c, Sp, st, RIDGE, k=...)"""
+    P = [Sp(*p) for p in pts]; s0 = float(np.mean([p[2] for p in P])) * width
+    base = (0.05 if st == 'ink' else 0.10) if base is None else base
+    col = col or ((0.18, 0.16, 0.14) if st == 'ink' else (0.0, 0.0, 0.03))
+    c.save(); c.set_line_cap(cairo.LINE_CAP_ROUND); c.set_line_join(cairo.LINE_JOIN_ROUND)
+    for wd, al in ((150, 0.5), (95, 0.7), (50, 1.0)):
+        _polyline(c, [p[:2] for p in P]); c.set_source_rgba(*col, (base + 0.10 * k) * al); c.set_line_width(wd * s0); c.stroke()
+    for u, v, w_ in np.random.default_rng(seed).random((strokes, 3)):          # 皴笔：短斜线
+        i = min(len(P) - 2, int(u * (len(P) - 1))); f = u * (len(P) - 1) - i
+        x = P[i][0] + (P[i + 1][0] - P[i][0]) * f; y = P[i][1] + (P[i + 1][1] - P[i][1]) * f + (v - 0.5) * 70 * s0
+        c.move_to(x - 14 * s0, y - 10 * s0); c.line_to(x + 10 * s0, y + 12 * s0); c.set_source_rgba(*col, (0.10 + 0.22 * k) * (0.5 + w_)); c.set_line_width(3.5 * s0); c.stroke()
+    c.restore()
+
+
+def egg_hat(c, hx, hy, R, facing, hat, hatc, look, al, OLc, lw, u):
+    """地图蛋蛋兵的帽子（army_egg 和 eggact.egg 共用）。hat: 'bajiao' | 'strawhat' | 'ancient' | 'junmao' | 其他=钢盔。"""
+    c.set_line_width(lw)
+    if hat == 'bajiao':
+        c.move_to(hx - 1.05 * R, hy - 0.25 * R); c.line_to(hx - 1.1 * R, hy - 0.9 * R); c.line_to(hx - 0.5 * R, hy - 1.2 * R); c.line_to(hx + 0.5 * R, hy - 1.2 * R); c.line_to(hx + 1.1 * R, hy - 0.9 * R); c.line_to(hx + 1.05 * R, hy - 0.25 * R)
+        c.line_to(hx + facing * 1.5 * R, hy - 0.2 * R); c.line_to(hx + facing * 1.0 * R, hy - 0.32 * R); c.close_path(); c.set_source_rgba(*hatc, al); c.fill_preserve(); c.set_source_rgba(*OLc, al); c.stroke()
+        if look.get('star', True): c.arc(hx + facing * 0.4 * R, hy - 0.7 * R, 0.2 * R, 0, TAU); c.set_source_rgba(0.92, 0.1, 0.08, al); c.fill()
+    elif hat == 'strawhat':
+        c.save(); c.translate(hx, hy - 0.5 * R); c.scale(1, 0.3); c.arc(0, 0, 1.5 * R, 0, TAU); c.restore(); c.set_source_rgba(*hatc, al); c.fill_preserve(); c.set_source_rgba(*OLc, al); c.stroke()
+        c.save(); c.translate(hx, hy - 0.68 * R); c.scale(1, 0.7); c.arc(0, 0, 0.75 * R, math.pi, TAU); c.restore(); c.close_path(); c.set_source_rgba(*hatc, al); c.fill_preserve(); c.set_source_rgba(*OLc, al); c.stroke()
+    elif hat == 'ancient':                                          # 古代头盔：圆顶 + 盔沿 + 盔缨
+        c.move_to(hx - 1.15 * R, hy - 0.05 * R); c.curve_to(hx - 1.2 * R, hy - 1.45 * R, hx + 1.2 * R, hy - 1.45 * R, hx + 1.15 * R, hy - 0.05 * R); c.close_path(); c.set_source_rgba(*hatc, al); c.fill_preserve(); c.set_source_rgba(*OLc, al); c.stroke()
+        c.move_to(hx - 1.15 * R, hy - 0.25 * R); c.line_to(hx + 1.15 * R, hy - 0.25 * R); c.set_source_rgba(*look.get('band', (0.85, 0.7, 0.25)), al); c.set_line_width(u * 0.18); c.stroke(); c.set_line_width(lw)
+        c.move_to(hx, hy - 1.05 * R); c.curve_to(hx - facing * 0.2 * R, hy - 1.7 * R, hx - facing * 0.7 * R, hy - 1.9 * R, hx - facing * 1.0 * R, hy - 1.6 * R); c.set_source_rgba(*look.get('plume', (0.9, 0.12, 0.08)), al); c.set_line_width(u * 0.3); c.stroke(); c.set_line_width(lw)
+    elif hat == 'junmao':
+        c.rectangle(hx - 0.95 * R, hy - 1.0 * R, 1.9 * R, 0.62 * R); c.set_source_rgba(*hatc, al); c.fill_preserve(); c.set_source_rgba(*OLc, al); c.stroke()
+        c.save(); c.translate(hx, hy - 1.0 * R); c.scale(1.3, 0.38); c.arc(0, 0, R, 0, TAU); c.restore(); c.set_source_rgba(*hatc, al); c.fill_preserve(); c.set_source_rgba(*OLc, al); c.stroke()
+        c.move_to(hx + facing * 0.3 * R, hy - 0.36 * R); c.line_to(hx + facing * 1.4 * R, hy - 0.3 * R); c.set_source_rgba(*OLc, al); c.set_line_width(u * 0.16); c.stroke(); c.set_line_width(lw)
+    else:
+        c.move_to(hx - 1.2 * R, hy - 0.1 * R); c.curve_to(hx - 1.2 * R, hy - 1.5 * R, hx + 1.2 * R, hy - 1.5 * R, hx + 1.2 * R, hy - 0.2 * R); c.close_path(); c.set_source_rgba(*hatc, al); c.fill_preserve(); c.set_source_rgba(*OLc, al); c.stroke()
+
+
 class MapShot:
-    def __init__(self, world, sc):
+    def __init__(self, world, sc, clamp=None):
         self.w = world; self.sc = sc
+        self.clamp_on = sc.get('clamp', True) if clamp is None else bool(clamp)      # 镜头防露边：默认开
+        self.pad_screen, self.pad_tex = sc.get('clamp_pad', CLAMP_PAD)
         self.cps = [self._cam_path(k) for k in sc.get('camseg', [[(0, (world.LON0 + world.LON1) / 2, (world.LAT0 + world.LAT1) / 2, 0.62, 0)]])]
         self.splines = [self._spline(a[5]) for a in sc.get('arrows', [])]
         self.mount = []
@@ -53,24 +105,84 @@ class MapShot:
         arr = np.stack([np.interp(ts, [k[0] for k in keys], [k[j] for k in keys]) for j in (1, 2, 3, 4)], 1)
         pad = 12; a = np.concatenate([np.repeat(arr[:1], pad, 0), arr, np.repeat(arr[-1:], pad, 0)])
         ker = np.exp(-np.linspace(-2.2, 2.2, 2 * pad + 1) ** 2); ker /= ker.sum()                  # 平滑，避免镜头一顿一顿
-        return ts, np.stack([np.convolve(a[:, j], ker, 'valid') for j in range(4)], 1)
+        arr = np.stack([np.convolve(a[:, j], ker, 'valid') for j in range(4)], 1)
+        if self.clamp_on: arr = self._clamp_track(ts, arr)
+        return ts, arr
 
-    def camera(self, t):
-        """-> (3x3 单应矩阵：纹理坐标->屏幕, tilt)。zoom 越大越近；tilt=0 时画面是纹理上的一个正矩形。"""
-        seg = self.cps[0]
-        for ts, arr in self.cps:
-            if t >= ts[0] - 1e-6: seg = (ts, arr)
-        ts, arr = seg
-        lo, la, z, tl = [float(np.interp(t, ts, arr[:, j])) for j in range(4)]; tl = cl(tl); sx = sy = 0.0
-        for h, a in self.sc.get('shakes', []):
-            if 0 <= t - h < 1:
-                e = math.exp(-(t - h) / 0.13); sx += a * e * math.sin((t - h) * 85); sy += a * e * math.sin((t - h) * 67 + 1.3)
-                if a >= 20: z *= 1 + 0.07 * math.exp(-(t - h) * 6)
+    def _homography(self, lo, la, z, tl, sx=0.0, sy=0.0):
+        """镜头参数 -> 3x3 单应矩阵（纹理坐标 -> 屏幕）。"""
         ccx, ccy = self.w.P(lo, la); hw = 620 / z; hh = hw * SH / SW
         tq = np.float32([[ccx - 500 / z, ccy + 330 / z], [ccx + 500 / z, ccy + 330 / z], [ccx + 1040 / z, ccy - 560 / z], [ccx - 1040 / z, ccy - 560 / z]])
         vq = np.float32([[ccx - hw, ccy + hh], [ccx + hw, ccy + hh], [ccx + hw, ccy - hh], [ccx - hw, ccy - hh]])
         dst = np.float32([[0, SH + 40 * tl], [SW, SH + 40 * tl], [SW, 150 * tl], [0, 150 * tl]]) + np.float32([sx, sy])
-        return cv2.getPerspectiveTransform(np.float32(vq + (tq - vq) * tl), np.float32(dst)), tl      # 注意必须是 float32
+        return cv2.getPerspectiveTransform(np.float32(vq + (tq - vq) * tl), np.float32(dst))      # 注意必须是 float32
+
+    # ---------------------------------------------------------------- 防露边
+    @staticmethod
+    def tex_corners(Hm, m=0.0):
+        """画面四角（各往外扩 m 像素）反投到纹理上的坐标 (xs, ys) 和齐次分量 ws（ws<=0 表示越过了地平线）。"""
+        Hi = np.linalg.inv(np.float64(Hm)); P_ = np.array([[-m, -m, 1], [SW + m, -m, 1], [SW + m, SH + m, 1], [-m, SH + m, 1]], np.float64).T
+        v = Hi @ P_; return v[0] / v[2], v[1] / v[2], v[2]
+
+    def _shake_amp(self, t):
+        """t 时刻抖动的最大位移（像素），给防露边留余量用。"""
+        return sum(a * math.exp(-(t - h) / 0.13) for h, a in self.sc.get('shakes', []) if 0 <= t - h < 1)
+
+    def clamp_cam(self, lo, la, z, tl, m=None):
+        """把一组镜头参数夹到地图里面：画面四角（外扩 m 像素）反投到纹理上，要全部落在纹理内（内缩 pad_tex）。
+        范围比纹理还大就先拉近，再整体平移镜头中心。本来就在图里时原样返回。"""
+        W = self.w; e = self.pad_tex; m = self.pad_screen if m is None else m; TW, TH = W.TW, W.TH
+        for _ in range(80):
+            xs, ys, ws = self.tex_corners(self._homography(lo, la, z, tl), m)
+            if (ws <= 1e-9).any():
+                lo = (W.LON0 + W.LON1) / 2; la = (W.LAT0 + W.LAT1) / 2
+                z *= 1.04; continue
+            need = max((xs.max() - xs.min()) / (TW - 2 * e), (ys.max() - ys.min()) / (TH - 2 * e))
+            if need > 1.0: z *= need * 1.002; continue
+            dx = (e - xs.min()) if xs.min() < e - 1e-6 else (TW - e - xs.max()) if xs.max() > TW - e + 1e-6 else 0.0
+            dy = (e - ys.min()) if ys.min() < e - 1e-6 else (TH - e - ys.max()) if ys.max() > TH - e + 1e-6 else 0.0
+            if dx == 0.0 and dy == 0.0: break
+            lo += dx / (W.KX * W.K); la -= dy / W.K                     # 画面区域随中心整体平移，一步到位
+        xs, ys, ws = self.tex_corners(self._homography(lo, la, z, tl), m)
+        if (ws <= 1e-9).any() or xs.min() < e - 1e-3 or xs.max() > TW - e + 1e-3 or ys.min() < e - 1e-3 or ys.max() > TH - e + 1e-3:
+            raise ValueError('镜头无法夹紧到地图范围内，请调整 camseg 或 bbox')
+        return lo, la, z
+
+    def _clamp_track(self, ts, arr):
+        """逐帧夹紧，再只把"修正量"平滑一遍（先按窗口取极值再高斯），镜头不会在边上一顿；最后再硬夹一次。没出界的段原样返回。"""
+        ms = [self.pad_screen + self._shake_amp(float(t)) for t in ts]
+        a = arr.copy()
+        for i in range(len(a)): a[i, :3] = self.clamp_cam(*a[i], m=ms[i])
+        d = a - arr
+        if not np.any(d): return arr
+        raw = d.copy()
+        pad = 12; ker = np.exp(-np.linspace(-2.2, 2.2, 2 * pad + 1) ** 2); ker /= ker.sum()
+        def ext(x, f):
+            b = np.concatenate([np.repeat(x[:1], pad), x, np.repeat(x[-1:], pad)]); return f(np.lib.stride_tricks.sliding_window_view(b, 2 * pad + 1), axis=1)
+        def smooth(x):
+            b = np.concatenate([np.repeat(x[:1], pad), x, np.repeat(x[-1:], pad)]); return np.convolve(b, ker, 'valid')
+        for j in range(3):
+            if np.any(d[:, j]):
+                d[:, j] = smooth(ext(np.maximum(d[:, j], 0), np.max)) + smooth(ext(np.minimum(d[:, j], 0), np.min))
+                d[raw[:, j] == 0, j] = 0
+        a = arr + d
+        for i in range(len(a)): a[i, :3] = self.clamp_cam(*a[i], m=ms[i])
+        return a
+
+    def camera(self, t):
+        """-> (3x3 单应矩阵：纹理坐标->屏幕, tilt)。zoom 越大越近；tilt=0 时画面是纹理上的一个正矩形。clamp 开着时每帧再夹一次。"""
+        seg = self.cps[0]
+        for ts, arr in self.cps:
+            if t >= ts[0] - 1e-6: seg = (ts, arr)
+        ts, arr = seg
+        lo, la, z, tl = [float(np.interp(t, ts, arr[:, j])) for j in range(4)]; tl = cl(tl); sx = sy = 0.0; bumps = []
+        for h, a in self.sc.get('shakes', []):
+            if 0 <= t - h < 1:
+                e = math.exp(-(t - h) / 0.13); sx += a * e * math.sin((t - h) * 85); sy += a * e * math.sin((t - h) * 67 + 1.3)
+                if a >= 20: bumps.append(1 + 0.07 * math.exp(-(t - h) * 6))
+        if self.clamp_on: lo, la, z = self.clamp_cam(lo, la, z, tl, self.pad_screen + max(abs(sx), abs(sy)))     # 插值后的硬保证（抖动的位移算进余量）
+        for b in bumps: z *= b                                                       # 重抖时的瞬间推近只会更"在图里"
+        return self._homography(lo, la, z, tl, sx, sy), tl
 
     # ---------------------------------------------------------------- billboards
     @staticmethod
@@ -107,15 +219,16 @@ class MapShot:
         c.set_source_rgb(*flagcol); c.move_to(x + w * 0.1, y - fh); c.line_to(x + w * 1.15, y - fh + h * 0.3); c.line_to(x + w * 0.1, y - fh + h * 0.75); c.close_path(); c.fill()
 
     @staticmethod
-    def army_egg(c, x, y, s, oc, n, facing, st, t, moving, rout, seed, look, cav=0):
+    def army_egg(c, x, y, s, oc, n, facing, st, t, moving, rout, seed, look, cav=0, solo=False, banner=None):
         """大头兵方阵（Q 版题材）：look = dict(body 衣服色, hat 'bajiao'|'helmet'|'junmao'|'strawhat'|'ancient', hatcol 帽色, star 红星,
-        weapon 'rifle'(默认)|'spear'|'ji', plume 盔缨色, band 盔沿色)。cav=1 时骑马。返回旗顶 y。"""
+        weapon 'rifle'(默认)|'spear'|'ji', plume 盔缨色, band 盔沿色)。cav=1 时骑马。返回旗顶 y。
+        solo=True 画单个兵（小影子、小光晕、默认不带旗，围城一圈时用）；banner 单独指定画不画旗。"""
         body = look.get('body', oc); hatc = look.get('hatcol', tuple(v * 0.8 for v in body)); hat = look.get('hat', 'helmet'); OLc = (0.1, 0.08, 0.08); skin = (0.96, 0.84, 0.70)
         rows = 1 if n <= 5 else 2 if n < 14 else 3 if n < 34 else 4 if n < 58 else 5
         cols = int(math.ceil(n / rows)); u = 13.0 * s; al = 1 - 0.75 * rout; lw = max(1.0, u * 0.11)
-        c.set_source_rgba(0, 0, 0, (0.22 if st == 'ink' else 0.45) * al); c.save(); c.translate(x, y + u * 0.3); c.scale(1, 0.3); c.arc(0, 0, max(2.2, cols * 0.78 + rout * 3) * u, 0, TAU); c.fill(); c.restore()
+        c.set_source_rgba(0, 0, 0, (0.22 if st == 'ink' else 0.45) * al); c.save(); c.translate(x, y + u * 0.3); c.scale(1, 0.3); c.arc(0, 0, (0.75 if solo else max(2.2, cols * 0.78 + rout * 3)) * u, 0, TAU); c.fill(); c.restore()
         if st == 'night':
-            rr = max(3.0, cols * 1.3) * u; g = cairo.RadialGradient(x, y - u * 1.2, 0, x, y - u * 1.2, rr)
+            rr = (1.4 if solo else max(3.0, cols * 1.3)) * u; g = cairo.RadialGradient(x, y - u * 1.2, 0, x, y - u * 1.2, rr)
             g.add_color_stop_rgba(0, *oc, 0.5 * al); g.add_color_stop_rgba(0.5, *oc, 0.18 * al); g.add_color_stop_rgba(1, *oc, 0)
             c.save(); c.translate(0, (y - u * 1.2) * 0.45); c.scale(1, 0.55); c.set_source(g); c.arc(x, y - u * 1.2, rr, 0, TAU); c.fill(); c.restore()
         c.set_line_cap(cairo.LINE_CAP_ROUND); k_ = 0
@@ -150,25 +263,10 @@ class MapShot:
                 c.rectangle(fx - u * 0.38, fy - u * 1.2, u * 0.76, u * 0.8); c.set_source_rgba(*body, al); c.fill_preserve(); c.set_source_rgba(*OLc, al); c.set_line_width(lw); c.stroke()
                 hx, hy, R = fx + facing * u * 0.06, fy - u * 1.72, u * 0.56
                 c.arc(hx, hy, R, 0, TAU); c.set_source_rgba(*skin, al); c.fill_preserve(); c.set_source_rgba(*OLc, al); c.stroke()
-                if hat == 'bajiao':
-                    c.move_to(hx - 1.05 * R, hy - 0.25 * R); c.line_to(hx - 1.1 * R, hy - 0.9 * R); c.line_to(hx - 0.5 * R, hy - 1.2 * R); c.line_to(hx + 0.5 * R, hy - 1.2 * R); c.line_to(hx + 1.1 * R, hy - 0.9 * R); c.line_to(hx + 1.05 * R, hy - 0.25 * R)
-                    c.line_to(hx + facing * 1.5 * R, hy - 0.2 * R); c.line_to(hx + facing * 1.0 * R, hy - 0.32 * R); c.close_path(); c.set_source_rgba(*hatc, al); c.fill_preserve(); c.set_source_rgba(*OLc, al); c.stroke()
-                    if look.get('star', True): c.arc(hx + facing * 0.4 * R, hy - 0.7 * R, 0.2 * R, 0, TAU); c.set_source_rgba(0.92, 0.1, 0.08, al); c.fill()
-                elif hat == 'strawhat':
-                    c.save(); c.translate(hx, hy - 0.5 * R); c.scale(1, 0.3); c.arc(0, 0, 1.5 * R, 0, TAU); c.restore(); c.set_source_rgba(*hatc, al); c.fill_preserve(); c.set_source_rgba(*OLc, al); c.stroke()
-                    c.save(); c.translate(hx, hy - 0.68 * R); c.scale(1, 0.7); c.arc(0, 0, 0.75 * R, math.pi, TAU); c.restore(); c.close_path(); c.set_source_rgba(*hatc, al); c.fill_preserve(); c.set_source_rgba(*OLc, al); c.stroke()
-                elif hat == 'ancient':                                          # 古代头盔：圆顶 + 盔沿 + 盔缨
-                    c.move_to(hx - 1.15 * R, hy - 0.05 * R); c.curve_to(hx - 1.2 * R, hy - 1.45 * R, hx + 1.2 * R, hy - 1.45 * R, hx + 1.15 * R, hy - 0.05 * R); c.close_path(); c.set_source_rgba(*hatc, al); c.fill_preserve(); c.set_source_rgba(*OLc, al); c.stroke()
-                    c.move_to(hx - 1.15 * R, hy - 0.25 * R); c.line_to(hx + 1.15 * R, hy - 0.25 * R); c.set_source_rgba(*look.get('band', (0.85, 0.7, 0.25)), al); c.set_line_width(u * 0.18); c.stroke(); c.set_line_width(lw)
-                    c.move_to(hx, hy - 1.05 * R); c.curve_to(hx - facing * 0.2 * R, hy - 1.7 * R, hx - facing * 0.7 * R, hy - 1.9 * R, hx - facing * 1.0 * R, hy - 1.6 * R); c.set_source_rgba(*look.get('plume', (0.9, 0.12, 0.08)), al); c.set_line_width(u * 0.3); c.stroke(); c.set_line_width(lw)
-                elif hat == 'junmao':
-                    c.rectangle(hx - 0.95 * R, hy - 1.0 * R, 1.9 * R, 0.62 * R); c.set_source_rgba(*hatc, al); c.fill_preserve(); c.set_source_rgba(*OLc, al); c.stroke()
-                    c.save(); c.translate(hx, hy - 1.0 * R); c.scale(1.3, 0.38); c.arc(0, 0, R, 0, TAU); c.restore(); c.set_source_rgba(*hatc, al); c.fill_preserve(); c.set_source_rgba(*OLc, al); c.stroke()
-                    c.move_to(hx + facing * 0.3 * R, hy - 0.36 * R); c.line_to(hx + facing * 1.4 * R, hy - 0.3 * R); c.set_source_rgba(*OLc, al); c.set_line_width(u * 0.16); c.stroke(); c.set_line_width(lw)
-                else:
-                    c.move_to(hx - 1.2 * R, hy - 0.1 * R); c.curve_to(hx - 1.2 * R, hy - 1.5 * R, hx + 1.2 * R, hy - 1.5 * R, hx + 1.2 * R, hy - 0.2 * R); c.close_path(); c.set_source_rgba(*hatc, al); c.fill_preserve(); c.set_source_rgba(*OLc, al); c.stroke()
+                egg_hat(c, hx, hy, R, facing, hat, hatc, look, al, OLc, lw, u)
                 c.set_source_rgba(*OLc, al)
                 for q in (-1, 1): c.arc(hx + facing * 0.28 * R + q * 0.3 * R, hy + 0.15 * R, 0.11 * R, 0, TAU); c.fill()
+        if not (not solo if banner is None else banner): return y - u * 3.2
         bx = x - facing * min(cols, 6) * u * 0.3; by = y - rows * u * 0.95; fl = math.sin(t * 7) * u * 0.25; bf = -facing
         c.set_source_rgba(*((0.08, 0.07, 0.07) if st == 'ink' else (1.0, 0.9, 0.7)), al); c.set_line_width(max(1.5, u * 0.2)); c.move_to(bx, by + u * 2.0); c.line_to(bx, by - u * 4.6); c.stroke()
         c.set_source_rgba(*oc, al); c.move_to(bx, by - u * 4.6)
@@ -177,15 +275,15 @@ class MapShot:
         return by - u * 5.0
 
     @staticmethod
-    def army(c, x, y, s, oc, n, cav, facing, st, t, moving, rout=0.0, seed=0):
-        """小人方阵：n 个人（由 figs(兵力) 得出），cav=1 画骑兵。rout 0..1 溃散。返回旗顶 y（放名字用）。"""
+    def army(c, x, y, s, oc, n, cav, facing, st, t, moving, rout=0.0, seed=0, solo=False, banner=None):
+        """小人方阵：n 个人（由 figs(兵力) 得出），cav=1 画骑兵。rout 0..1 溃散。返回旗顶 y（放名字用）。solo / banner 同 army_egg。"""
         if st == 'ink': body, rimc = (0.08, 0.07, 0.07), oc
         else: body, rimc = tuple(min(1, v * 0.85 + 0.28) for v in oc), (1.0, 0.96, 0.88)       # 夜色：亮色小人
         rows = 1 if n <= 5 else 2 if n < 14 else 3 if n < 34 else 4 if n < 58 else 5
         cols = int(math.ceil(n / rows)); u = 12.5 * s; al = 1 - 0.75 * rout
-        c.set_source_rgba(0, 0, 0, (0.25 if st == 'ink' else 0.5) * al); c.save(); c.translate(x, y + u * 0.3); c.scale(1, 0.3); c.arc(0, 0, max(2.2, cols * 0.72 + rout * 3) * u, 0, TAU); c.fill(); c.restore()
+        c.set_source_rgba(0, 0, 0, (0.25 if st == 'ink' else 0.5) * al); c.save(); c.translate(x, y + u * 0.3); c.scale(1, 0.3); c.arc(0, 0, (0.75 if solo else max(2.2, cols * 0.72 + rout * 3)) * u, 0, TAU); c.fill(); c.restore()
         if st == 'night':        # 火把光晕
-            rr = max(3.0, cols * 1.3) * u; g = cairo.RadialGradient(x, y - u * 1.2, 0, x, y - u * 1.2, rr)
+            rr = (1.4 if solo else max(3.0, cols * 1.3)) * u; g = cairo.RadialGradient(x, y - u * 1.2, 0, x, y - u * 1.2, rr)
             g.add_color_stop_rgba(0, *oc, 0.55 * al); g.add_color_stop_rgba(0.5, *oc, 0.2 * al); g.add_color_stop_rgba(1, *oc, 0)
             c.save(); c.translate(0, (y - u * 1.2) * 0.45); c.scale(1, 0.55); c.set_source(g); c.arc(x, y - u * 1.2, rr, 0, TAU); c.fill(); c.restore()
         c.set_line_cap(cairo.LINE_CAP_ROUND); k_ = 0
@@ -205,6 +303,7 @@ class MapShot:
                 c.arc(fx + lean * 1.2, fy - hh * 0.8, u * 0.33, 0, TAU); c.fill()
                 if rout < 0.3:
                     c.set_line_width(max(1, u * 0.14)); c.move_to(fx + facing * u * 0.35, fy - hh * 0.2); c.line_to(fx + facing * u * (0.75 + 0.5 * moving), fy - hh * 1.35); c.stroke()
+        if not (not solo if banner is None else banner): return y - u * 2.8
         bx = x - facing * min(cols, 6) * u * 0.25; by = y - rows * u * 0.9; fl = math.sin(t * 7) * u * 0.25; bf = -facing
         c.set_source_rgba(*((0.08, 0.07, 0.07) if st == 'ink' else (1.0, 0.9, 0.7)), al); c.set_line_width(max(1.5, u * 0.22)); c.move_to(bx, by + u * 2.2); c.line_to(bx, by - u * 5.2); c.stroke()
         c.set_source_rgba(*oc, al); c.move_to(bx, by - u * 5.2)
@@ -312,7 +411,21 @@ class MapShot:
             if A.get('die') and rl and t > rl[-1][0]: r = max(r, ease((t - rl[-1][0]) / max(1e-3, A['die'] - rl[-1][0])))
             sx, sy, s_ = Sp(lo, la); appear = ease((t - path[0][0]) / 0.25)
             tag = next((tx for (a0, a1, tx) in A.get('tags', []) if a0 <= t < a1), None)
-            items.append((sy, 2, sx, s_, (A['n'], A['o'], max(3, int(figs(wan) * appear * sc.get('fig_scale', 1.0))), A.get('cav', 0), fac, mv, r, tag), ai))
+            n_ = max(3, int(figs(wan) * appear * sc.get('fig_scale', 1.0)))
+            if A.get('form', 'block') == 'ring':                                 # 围城：散成一圈
+                RG_ = A.get('ring', {}); rt0, rt1 = RG_.get('t', (path[0][0], 1e9)); spin = RG_.get('spin', 0.0)
+                kr = ease((t - rt0) / 0.4) * (1 - ease((t - rt1) / 0.4))
+                if kr > 0:
+                    rr = RG_.get('r', 0.35 * W.ds) * kr; a0 = RG_.get('a0', 0.6); nn = RG_.get('n', n_); turn = TAU * spin * max(0.0, t - rt0)
+                    mvr = 1.0 if (spin or kr < 1) else mv
+                    for i in range(nn):
+                        ang = a0 - i / nn * TAU * kr - turn
+                        px_, py_, ps_ = Sp(lo + rr * math.cos(ang) / W.KX, la - rr * math.sin(ang))
+                        if spin: q_ = Sp(lo + rr * math.cos(ang - 0.05 * math.copysign(1, spin)) / W.KX, la - rr * math.sin(ang - 0.05 * math.copysign(1, spin))); fc = 1 if q_[0] >= px_ else -1
+                        else: fc = 1 if px_ < sx else -1                       # 原地围着：脸朝城
+                        items.append((py_, 3, px_, ps_, (A['n'], A['o'], A.get('cav', 0), fc, mvr, r, i == 0, tag), ai * 1000 + i))
+                    continue
+            items.append((sy, 2, sx, s_, (A['n'], A['o'], n_, A.get('cav', 0), fac, mv, r, tag), ai))
         items.sort(key=lambda z: z[0])               # 远的先画
         for sy, kind, sx, s_, dat, seed in items:
             if kind == 0: self.mountain(c, sx, sy, s_ * dat * 0.8, seed, st)
@@ -322,6 +435,11 @@ class MapShot:
                     w = (t - tf) / 0.7; rr = (30 + 150 * eout(w)) * s_
                     c.save(); c.translate(sx, sy); c.scale(1, 0.5 + 0.5 * (1 - tilt)); c.set_source_rgba(*(self.col(o, st) if st == 'ink' else (1.0, 0.85, 0.5)), 0.85 * (1 - w)); c.set_line_width(10 * s_ * (1 - w) + 2); c.arc(0, 0, rr, 0, TAU); c.stroke(); c.restore()
                 self.city_icon(c, sx, sy, s_ * 0.85, NEUTRAL_FLAG[st] if neutral else self.col(o, st), show, st, pulse); labels.append((sx, sy, s_, nm, show, None))
+            elif kind == 3:                                                     # 围城一圈里的单个兵；第一个兵扛旗、挂名字
+                nm, o, cav, fac, mv, r, flag, tag = dat
+                oc = self.col(o, st) if not W.sides[o].get('neutral') else (0.45, 0.42, 0.36); egg = sc.get('egg')
+                top = self.army_egg(c, sx, sy, s_, oc, 1, fac, st, t, mv, r, seed, egg.get(nm, egg.get(o, {})), cav, solo=True, banner=flag) if egg else self.army(c, sx, sy, s_, oc, 1, cav, fac, st, t, mv, r, seed, solo=True, banner=flag)
+                if flag and r < 0.8: labels.append((sx, top, s_, nm, -1 - o, tag))
             else:
                 nm, o, n, cav, fac, mv, r, tag = dat
                 oc = self.col(o, st) if not W.sides[o].get('neutral') else (0.45, 0.42, 0.36)
